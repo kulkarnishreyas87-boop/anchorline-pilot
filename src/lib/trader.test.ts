@@ -1,0 +1,132 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { FakeBroker, fakeJudge } from "./fake";
+import { MemoryStore } from "./store";
+import { runTick } from "./trader";
+import { DEFAULT_RULES } from "./rules";
+import type { Decision, NewsEvent, Rules, TickLog, Trade, Trust } from "./types";
+
+const setup = () => ({ broker: new FakeBroker(), store: new MemoryStore(), judge: fakeJudge(), sleep: async () => {} });
+type S = ReturnType<typeof setup>;
+const trades = (s: S) => s.store.list<Trade>("trade");
+const edit = async (s: S, change: Partial<Trade>) => { for (const t of await trades(s)) await s.store.put("trade", { ...t, ...change }); };
+/** Pretend the position was bought this many trading days ago. */
+const age = (s: S, days: number) => edit(s, { entryAt: new Date(Date.now() - days * 86400000).toISOString(), entryDate: s.broker.days[4 - days].date });
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+const setRules = (s: S, r: Partial<Rules>) => s.store.put("meta", { id: "rules", rules: { ...DEFAULT_RULES, ...r } });
+const waiting = (b: FakeBroker, sym: string) => b.all.filter((o) => o.symbol === sym && o.side === "sell" && ["new", "held"].includes(o.status));
+
+test("good news leads to one explained, protected, correctly sized buy", async () => {
+  const s = setup(); s.broker.addNews("AAA");
+  const r = (await runTick(s)) as TickLog;
+  assert.equal(r.error, null); assert.deepEqual(r.notes, []); assert.deepEqual(r.bought, ["AAA"]);
+  const [t] = await trades(s);
+  assert.equal(t.status, "open"); assert.match(t.url, /^https/); assert.match(t.reason, /record five-year/);
+  assert.ok(t.qty > 0 && t.qty * 100 <= 8000);
+  assert.equal(waiting(s.broker, "AAA").length, 2);
+});
+
+test("the same news never buys twice, across runs or at the same moment", async () => {
+  const s = setup(); s.broker.addNews("AAA"); s.broker.addNews("AAA");
+  const rs = await Promise.all([runTick(s), runTick(s), runTick(s)]);
+  assert.equal(rs.filter((x) => x.skipped).length, 2);
+  await runTick(s);
+  assert.equal(s.broker.calls.buy, 1); assert.equal((await trades(s)).length, 1);
+});
+
+test("order sent but the reply was lost: found, not resent", async () => {
+  const s = setup(); s.broker.addNews("AAA"); s.broker.loseReplyOnBuy = true;
+  await runTick(s); s.broker.loseReplyOnBuy = false; await runTick(s);
+  assert.equal(s.broker.calls.buy, 1); assert.equal((await trades(s))[0].status, "open");
+});
+
+test("order never arrived: dropped, not blindly resent", async () => {
+  const s = setup(); s.broker.addNews("AAA"); s.broker.failBuy = true; await runTick(s);
+  assert.equal((await trades(s))[0].status, "planned");
+  await edit(s, { createdAt: ago(300000) });
+  s.broker.failBuy = false; await runTick(s);
+  assert.equal((await trades(s))[0].status, "failed"); assert.equal(s.broker.calls.buy, 1);
+});
+
+test("planned exit on day 2 cancels the stop first, then sells everything", async () => {
+  const s = setup(); s.broker.addNews("AAA"); await runTick(s); await age(s, 1);
+  s.broker.price.AAA = 103; await runTick(s);
+  const [t] = await trades(s);
+  assert.equal(t.status, "closed"); assert.match(t.exitReason!, /Planned exit/); assert.ok(t.pnl! > 0);
+  assert.equal(s.broker.held.AAA.qty, 0); assert.equal(waiting(s.broker, "AAA").length, 0);
+});
+
+test("exits still work when the AI and the news are down", async () => {
+  const s = setup(); s.broker.addNews("AAA"); await runTick(s); await age(s, 2);
+  s.judge = fakeJudge({}, false); s.broker.news = async () => { throw new Error("news down"); };
+  await runTick(s);
+  const [t] = await trades(s);
+  assert.equal(t.status, "closed"); assert.match(t.exitReason!, /must be sold/);
+});
+
+test("a stop-loss hit at the broker is recorded, and the source is trusted less", async () => {
+  const s = setup(); s.broker.addNews("AAA"); await runTick(s);
+  s.broker.price.AAA = 95; s.broker.fill(s.broker.all.find((o) => o.type === "stop")!, 95); await runTick(s);
+  const [t] = await trades(s); assert.equal(t.status, "closed"); assert.match(t.exitReason!, /Stop-loss/);
+  const tr = await s.store.get<Trust>("trust", "source:benzinga");
+  assert.ok(tr!.score < 0.6); assert.equal(tr!.n, 1);
+  await runTick(s); assert.equal((await s.store.get<Trust>("trust", "source:benzinga"))!.n, 1);
+});
+
+test("a missing stop-loss is put back", async () => {
+  const s = setup(); s.broker.addNews("AAA"); await runTick(s);
+  await edit(s, { entryAt: ago(120000) });
+  for (const o of waiting(s.broker, "AAA")) o.status = "canceled";
+  await runTick(s); assert.equal(waiting(s.broker, "AAA").length, 2);
+});
+
+test("a holding near 10% is trimmed and protected again", async () => {
+  const s = setup(); s.broker.addNews("AAA"); await runTick(s);
+  await edit(s, { target: 500, entryAt: ago(120000) });
+  s.broker.price.AAA = 150; await runTick(s);
+  assert.ok((s.broker.held.AAA.qty * 150) / (await s.broker.account()).equity < 0.08);
+  assert.equal((await trades(s))[0].status, "open"); assert.equal(waiting(s.broker, "AAA").length, 2);
+});
+
+test("never more than ten stocks, and the cash reserve is kept", async () => {
+  const s = setup(); for (let i = 0; i < 16; i++) s.broker.addNews(`S${i}`);
+  for (let i = 0; i < 8; i++) await runTick(s);
+  assert.equal((await s.broker.positions()).length, 10); assert.ok(s.broker.cash > 5000);
+});
+
+test("late, weak, invented or bad news is refused, with the reason kept", async () => {
+  const cases: [string, (s: S) => void, RegExp][] = [
+    ["late", (s) => { s.broker.before.AAA = 90; }, /too late/],
+    ["weak", (s) => { s.judge = fakeJudge({ strength: 0.4 }); }, /below/],
+    ["wrong stock", (s) => { s.judge = fakeJudge({ symbol: "ZZZ" }); }, /doesn't list/],
+    ["made-up quote", (s) => { s.judge = fakeJudge({ quote: "profits will triple next year" }); }, /isn't in the article/],
+    ["bad news", (s) => { s.judge = fakeJudge({ direction: "negative" }); }, /only buys on good news/],
+    ["no link", (s) => { s.broker.articles[0].url = null; }, /No link/],
+    ["old move", (s) => { s.broker.articles[0].headline = "Why AAA shares are surging today"; }, /already happened/],
+  ];
+  for (const [name, change, want] of cases) {
+    const s = setup(); s.broker.addNews("AAA"); change(s); await runTick(s);
+    assert.equal(s.broker.calls.buy, 0, name);
+    assert.match((await s.store.list<NewsEvent>("event"))[0].why, want, name);
+  }
+});
+
+test("if the AI fails, articles wait and are read on the next run", async () => {
+  const s = setup(); s.broker.addNews("AAA"); s.judge = fakeJudge({}, false); await runTick(s);
+  assert.equal(s.broker.calls.buy, 0);
+  s.judge = fakeJudge(); await runTick(s); assert.equal(s.broker.calls.buy, 1);
+});
+
+test("Karthik's pause, sector ban and close-all are obeyed", async () => {
+  let s = setup(); s.broker.addNews("AAA"); await setRules(s, { paused: true }); await runTick(s);
+  assert.equal(s.broker.calls.buy, 0);
+  s = setup(); s.broker.addNews("AAA"); await setRules(s, { bannedSectors: ["technology"] }); await runTick(s);
+  assert.equal(s.broker.calls.buy, 0); assert.match((await s.store.list<Decision>("decision"))[0].why, /ruled out/);
+  s = setup(); s.broker.addNews("AAA"); await runTick(s); await setRules(s, { closeAll: true }); await runTick(s);
+  assert.equal(s.broker.held.AAA.qty, 0);
+});
+
+test("nothing is bought when the market is closed", async () => {
+  const s = setup(); s.broker.addNews("AAA"); s.broker.isOpen = false; await runTick(s);
+  assert.equal(s.broker.calls.buy, 0);
+});
