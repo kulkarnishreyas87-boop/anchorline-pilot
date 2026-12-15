@@ -2,13 +2,15 @@ import { AlpacaError, type Broker } from "./alpaca";
 import type { Judge } from "./judge";
 import { dropReason, verdictProblem } from "./news";
 import {
-  DEFAULT_RULES, MAX_MOVE_SINCE_NEWS_PCT, MIN_DOLLAR_VOLUME, MIN_PRICE, TRUST_START,
-  bracketPrices, buyWindow, exitCall, finalScore, lossGate, nyDate, sizeShares, stopPct, trustScore,
+  MAX_MOVE_SINCE_NEWS_PCT, MIN_DOLLAR_VOLUME, TRUST_START,
+  banReason, bracketPrices, buyWindow, exitCall, finalScore, foldRules, lossGate, nyDate, sizeShares, stopPct, surplus, trustScore,
 } from "./rules";
 import type { Store } from "./store";
-import type { Article, Decision, NewsEvent, Order, Position, Rules, TickLog, Trade, TradingDay, Trust } from "./types";
+import { handleInbox, type MailDeps } from "./inbox";
+import { sendDueReport } from "./report";
+import type { Article, Decision, NewsEvent, Order, Position, RuleChange, Rules, TickLog, Trade, TradingDay, Trust } from "./types";
 
-export type TickDeps = { broker: Broker; store: Store; judge: Judge; endDate?: string | null; sleep?: (ms: number) => Promise<void> };
+export type TickDeps = { broker: Broker; store: Store; judge: Judge; endDate?: string | null; mail?: MailDeps; sleep?: (ms: number) => Promise<void> };
 export type TickResult = { skipped: true } | (TickLog & { skipped?: false });
 
 const LIVE = new Set(["planned", "submitted", "open", "exiting"]);
@@ -19,8 +21,8 @@ const BATCH = 20;
 const r2 = (n: number) => Math.round(n * 100) / 100;
 const money = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
-export async function currentRules(store: Store): Promise<Rules> {
-  return { ...DEFAULT_RULES, ...((await store.get<{ id: string; rules: Rules }>("meta", "rules"))?.rules ?? {}) };
+export async function currentRules(store: Store, now = Date.now()): Promise<Rules> {
+  return foldRules(await store.list<RuleChange>("rules", 500), now);
 }
 
 /** One full cycle. Safe to call at any time and as often as you like: a lock lets only one run. */
@@ -29,11 +31,14 @@ export async function runTick(d: TickDeps): Promise<TickResult> {
   if (!token) return { skipped: true };
   const started = Date.now();
   const log: TickLog = { id: `t${started}`, at: new Date(started).toISOString(), ms: 0, open: false, bought: [], sold: [], newArticles: 0, notes: [], error: null };
+  const step = async (name: string, fn: () => Promise<unknown>) => {
+    try { await fn(); } catch (e) { log.error = [log.error, `${name}: ${(e as Error).message.slice(0, 300)}`].filter(Boolean).join("; "); console.error(`${name} failed:`, (e as Error).message); }
+  };
   try {
-    await new Cycle(d, log).run();
-  } catch (e) {
-    log.error = (e as Error).message.slice(0, 400);
-    console.error("tick failed:", log.error);
+    // Email comes first, so a new condition applies to the very next decision. A fault in one step never stops the others.
+    if (d.mail) await step("inbox", () => handleInbox(d.store, d.mail!, log.notes));
+    await step("trading", () => new Cycle(d, log).run());
+    if (d.mail) await step("report", () => sendDueReport(d.store, d.broker, d.mail!, log.notes));
   } finally {
     log.ms = Date.now() - started;
     await d.store.put("tick", log).catch((e) => console.error("could not save the run log:", e.message));
@@ -76,21 +81,23 @@ class Cycle {
 
     // 2. Exits come before anything else, and still run if the news or the AI is down.
     if (clock.isOpen) {
+      const over = surplus(rules, positions, account.equity, account.cash);
       for (const t of trades.filter((x) => x.status === "open" || x.status === "exiting")) {
         await this.guard(t.symbol, async () => {
           const p = positions.find((x) => x.symbol === t.symbol);
           if (!p || p.qty <= 0) return;
-          const call = exitCall(t, p, rules, account.equity, clock, calendar, this.d.endDate ?? null)
+          const extra = over[t.symbol];
+          const call = (extra ? { qty: p.qty, kind: "sell" as const, reason: extra } : null) ?? exitCall(t, p, rules, account.equity, clock, calendar, this.d.endDate ?? null)
             ?? (t.status === "exiting" ? { qty: p.qty, kind: "sell" as const, reason: t.exitReason ?? "Finishing an earlier sale" } : null);
           if (call) await this.sellShares(t, call.qty, call.kind, call.reason);
-          if (t.status === "open") await this.ensureProtected(t);
+          if (t.status === "open") await this.ensureProtected(t, rules);
         });
       }
       positions = await b.positions();
     }
     for (const p of positions) if (!trades.some((t) => t.symbol === p.symbol)) this.note(`${p.symbol} is held at Alpaca but has no trade record`);
 
-    const meta = (await s.get<{ id: string; startEquity: number; haltDate: string | null }>("meta", "portfolio")) ?? { id: "portfolio", startEquity: account.equity, haltDate: null };
+    const meta = (await s.get<{ id: string; startedAt: string; startEquity: number; haltDate: string | null }>("meta", "portfolio")) ?? { id: "portfolio", startedAt: this.log.at, startEquity: account.equity, haltDate: null };
     const gate = lossGate(account, meta.startEquity, today, meta.haltDate);
     await s.put("meta", { ...meta, haltDate: gate.haltDate });
     await s.put("snapshot", { id: this.log.id, at: this.log.at, equity: account.equity, cash: account.cash, positions });
@@ -98,7 +105,8 @@ class Cycle {
     // 3. Read the news and buy, only when buying is allowed.
     const stop = buyWindow(clock, todays, this.d.endDate ?? null)
       ?? (rules.closeAll ? "Karthik asked for every position to be closed" : rules.paused ? "Karthik has paused buying" : gate.buys ? null : gate.why);
-    if (stop) { this.note(`Not buying: ${stop}`); return; }
+    const late = rules.maxHoldDays === 1 && todays && Date.parse(todays.close) - t0 < 120 * 60000 ? "Too late in the day to buy under a one-day holding limit" : null;
+    if (stop ?? late) { this.note(`Not buying: ${stop ?? late}`); return; }
     const since = this.freshSince(t0, today, calendar);
     await this.readNews(since, rules);
     const now = await b.account(); // exits above may have changed the cash
@@ -212,8 +220,16 @@ class Cycle {
   }
 
   /** Every open holding must have a stop waiting at the broker. Puts one back if it is missing. */
-  private async ensureProtected(t: Trade) {
+  private async ensureProtected(t: Trade, rules: Rules) {
     if (t.entryAt && Date.now() - Date.parse(t.entryAt) < 60000) return;
+    const want = rules.stopLossPct && t.entryPrice ? bracketPrices(t.entryPrice, rules.stopLossPct).stop : null;
+    if (want && Math.abs(want - t.stop) > 0.02) {
+      // Karthik changed the stop-loss: take the old one off, then the code below places the new one.
+      for (const o of await this.openSells(t.symbol)) await this.b.cancel(o.id);
+      for (let i = 0; i < 8 && (await this.openSells(t.symbol)).length; i++) await this.sleep(750);
+      t.stop = want; t.stopPct = rules.stopLossPct!;
+      await this.s.put("trade", t);
+    }
     if ((await this.openSells(t.symbol)).length) return;
     const p = (await this.b.positions()).find((x) => x.symbol === t.symbol);
     if (!p || p.qty <= 0) return;
@@ -276,6 +292,10 @@ class Cycle {
       .reduce((n, o) => n + (o.qty - o.filledQty) * (live.find((t) => t.clientId === o.clientId)?.plannedPrice ?? 0) * 1.01, 0);
     const recent = (await this.s.list<Trade>("trade", 200)).filter((t) => t.status !== "failed" && Date.now() - Date.parse(t.closedAt ?? t.createdAt) < 20 * 3600000);
 
+    const today = nyDate(new Date());
+    const already = recent.filter((t) => nyDate(t.createdAt) === today).length;
+    const boughtToday = () => already + this.log.bought.length;
+
     for (const { e, all, score, keys } of ranked) {
       if (this.log.bought.length >= MAX_BUYS_PER_TICK) break;
       const v = e.verdict!, a = e.article, sym = v.symbol;
@@ -286,8 +306,10 @@ class Cycle {
       };
       await this.guard(sym, async () => {
         if (score < rules.scoreBar) return skip(`Score ${score} is below the ${rules.scoreBar} needed (news strength ${v.strength}, adjusted for trust)`);
-        if (rules.bannedSymbols.includes(sym)) return skip("Karthik has ruled out this stock");
-        if (rules.bannedSectors.includes(v.sector)) return skip(`Karthik has ruled out the ${v.sector.replace(/_/g, " ")} sector`);
+        const ban = banReason(rules, sym, v.sector, a.source);
+        if (ban) return skip(ban);
+        if (rules.notes.length && rules.changedAt && e.seenAt < rules.changedAt) return skip("Read before Karthik's latest condition, so it wasn't checked against it");
+        if (rules.maxBuysPerDay !== null && boughtToday() >= rules.maxBuysPerDay) return skip(`Karthik's limit of ${rules.maxBuysPerDay} buys a day is reached`, false);
         if (new Set(all.map((x) => x.article.url)).size < rules.minSources) return skip(`Needs ${rules.minSources} separate articles`, false);
         if (c.positions.some((p) => p.symbol === sym) || recent.some((t) => t.symbol === sym)) return skip("Already traded or held recently");
         if (count >= rules.maxPositions) return skip(`Already holding the maximum of ${rules.maxPositions} stocks`, false);
@@ -297,7 +319,7 @@ class Cycle {
         const q = (await this.b.quotes([sym]))[sym];
         if (!q?.price) return skip("No price available", false);
         if (Date.now() - Date.parse(q.tradeTime) > 20 * 60000) return skip("The latest price is too old to trust", false);
-        if (q.price < MIN_PRICE) return skip(`Price is under $${MIN_PRICE}`);
+        if (q.price < rules.minPrice) return skip(`Price is under $${rules.minPrice}`);
         if (q.bid > 0 && q.ask > q.bid && (q.ask - q.bid) / q.price > 0.02) return skip("Gap between buying and selling price is too wide", false);
         const bars = (await this.b.dailyBars([sym]))[sym]?.slice(-14) ?? [];
         if (bars.length < 10) return skip("Not enough price history");
@@ -310,7 +332,7 @@ class Cycle {
         if (moved > MAX_MOVE_SINCE_NEWS_PCT) return skip(`Already up ${moved}% since the news, so we're too late`);
         if (moved < -2) return skip(`Down ${-moved}% since the news: the market disagrees with the good news`);
 
-        const sp = stopPct(range), { stop, target } = bracketPrices(q.price, sp);
+        const sp = rules.stopLossPct ?? stopPct(range), { stop, target } = bracketPrices(q.price, sp);
         const qty = sizeShares({ rules, equity: c.equity, cash: c.cash, pendingBuys: pending, price: q.price, stopPct: sp, half: c.half, heldValue: 0 });
         if (qty < 1) return skip("Not enough free cash after the reserve", false);
         const pct = r2((qty * q.price * 100) / c.equity);

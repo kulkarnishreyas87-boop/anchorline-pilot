@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { after } from "next/server";
 import { brokerFromEnv, mode } from "@/lib/alpaca";
 import { geminiJudge } from "@/lib/judge";
+import { mailFromEnv } from "@/lib/mail";
 import { PgStore } from "@/lib/store";
 import { runTick } from "@/lib/trader";
 
@@ -21,7 +22,8 @@ export async function POST(req: Request) {
   if (!process.env.DATABASE_URL) return Response.json({ ok: false, error: "DATABASE_URL is not set" }, { status: 503 });
   let broker;
   try { broker = brokerFromEnv(); } catch (e) { return Response.json({ ok: false, error: (e as Error).message }, { status: 503 }); }
-  const deps = { broker, store: new PgStore(mode()), judge: geminiJudge, endDate: process.env.PILOT_END?.trim() || null };
+  const store = new PgStore(mode());
+  const deps = { broker, store, mail: mailFromEnv(mode(), store) ?? undefined, judge: geminiJudge, endDate: process.env.PILOT_END?.trim() || null };
   if (new URL(req.url).searchParams.get("wait") === "1") return Response.json(await runTick(deps));
   after(async () => { await runTick(deps).catch((e) => console.error("tick crashed:", e.message)); });
   return Response.json({ ok: true, started: true }, { status: 202 });

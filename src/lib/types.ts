@@ -11,12 +11,36 @@ export type Rules = {
   planHoldDays: number; // normal exit day
   bannedSymbols: string[];
   bannedSectors: string[];
+  bannedSources: string[];
+  onlySymbols: string[]; // empty means any
+  onlySectors: string[];
+  sellSymbols: string[]; // sell these and don't buy them again until he lifts it
+  sellBanned: boolean; // also sell holdings that a ban covers
+  stopLossPct: number | null; // null: set from each stock's own movement
+  maxBuysPerDay: number | null;
+  minPrice: number;
   paused: boolean; // no new buys
   closeAll: boolean; // sell everything
   minSources: number; // separate articles needed behind a buy
   scoreBar: number; // strength x trust needed to buy
   notes: string[]; // written conditions the AI checks before each buy
+  reportTime: string; // HH:MM, India time
+  reportNotes: string[]; // what he wants different in the daily report
+  changedAt: string | null; // when he last changed anything
 };
+
+export type ListField = "bannedSymbols" | "bannedSectors" | "bannedSources" | "onlySymbols" | "onlySectors" | "sellSymbols" | "notes" | "reportNotes";
+/** One emailed change. The rules in force are the defaults plus every change active now, oldest first. */
+export type RuleChange = {
+  id: string; at: string; from: string | null; until: string | null; summary: string; quote: string;
+  set: Partial<Rules>; add: Partial<Record<ListField, string[]>>; remove: Partial<Record<ListField, string[]>>;
+};
+
+export type InMail = {
+  id: string; at: string; from: string; subject: string; text: string | null; messageId: string | null; auto: boolean; spoofed: boolean;
+  status: "waiting" | "handled"; tries: number; outcome: string | null; reply: string | null; replied: boolean; trusted: boolean;
+};
+export type Report = { id: string; due: string; at: string; to: string; subject: string; text: string; status: "sending" | "sent" | "failed" | "saved"; error: string | null };
 
 export type Account = { equity: number; lastEquity: number; cash: number };
 export type Clock = { now: string; isOpen: boolean; nextOpen: string; nextClose: string };

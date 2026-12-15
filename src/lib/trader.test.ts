@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { FakeBroker, fakeJudge } from "./fake";
 import { MemoryStore } from "./store";
 import { runTick } from "./trader";
-import { DEFAULT_RULES } from "./rules";
 import type { Decision, NewsEvent, Rules, TickLog, Trade, Trust } from "./types";
 
 const setup = () => ({ broker: new FakeBroker(), store: new MemoryStore(), judge: fakeJudge(), sleep: async () => {} });
@@ -13,7 +12,7 @@ const edit = async (s: S, change: Partial<Trade>) => { for (const t of await tra
 /** Pretend the position was bought this many trading days ago. */
 const age = (s: S, days: number) => edit(s, { entryAt: new Date(Date.now() - days * 86400000).toISOString(), entryDate: s.broker.days[4 - days].date });
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
-const setRules = (s: S, r: Partial<Rules>) => s.store.put("meta", { id: "rules", rules: { ...DEFAULT_RULES, ...r } });
+const setRules = (s: S, r: Partial<Rules>) => s.store.put("rules", { id: "r1", at: new Date().toISOString(), from: null, until: null, summary: "", quote: "", set: r, add: {}, remove: {} });
 const waiting = (b: FakeBroker, sym: string) => b.all.filter((o) => o.symbol === sym && o.side === "sell" && ["new", "held"].includes(o.status));
 
 test("good news leads to one explained, protected, correctly sized buy", async () => {

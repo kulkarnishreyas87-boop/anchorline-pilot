@@ -1,4 +1,4 @@
-import type { Account, Clock, Position, Rules, Trade, TradingDay } from "./types";
+import type { Account, Clock, ListField, Position, RuleChange, Rules, Trade, TradingDay } from "./types";
 
 /** Every limit in the pilot lives here as plain code. The AI never sees or sets any of it. */
 
@@ -6,13 +6,53 @@ export const DEFAULT_RULES: Rules = {
   version: 1, maxPositionPct: 10, targetPositionPct: 7, maxPositions: 10, cashReservePct: 5,
   maxHoldDays: 3, planHoldDays: 2, bannedSymbols: [], bannedSectors: [], paused: false, closeAll: false,
   minSources: 1, scoreBar: 0.65, notes: [],
+  bannedSources: [], onlySymbols: [], onlySectors: [], sellSymbols: [], sellBanned: false, stopLossPct: null, maxBuysPerDay: null, minPrice: 5,
+  reportTime: "19:30", reportNotes: [], changedAt: null,
 };
+
+/** The rules in force at a moment: the defaults plus each of Karthik's active changes, oldest first, so the newest wins. */
+export function foldRules(changes: RuleChange[], now: number): Rules {
+  const r: Rules = structuredClone(DEFAULT_RULES);
+  for (const c of [...changes].sort((a, b) => a.at.localeCompare(b.at))) {
+    if ((c.from && Date.parse(c.from) > now) || (c.until && Date.parse(c.until) <= now)) continue;
+    Object.assign(r, c.set);
+    for (const [k, v] of Object.entries(c.add) as [ListField, string[]][]) r[k] = [...new Set([...r[k], ...v])];
+    for (const [k, v] of Object.entries(c.remove) as [ListField, string[]][]) r[k] = v.includes("*") ? [] : r[k].filter((x) => !v.includes(x));
+    r.version += 1;
+    r.changedAt = c.from && c.from > c.at ? c.from : c.at;
+  }
+  r.planHoldDays = Math.min(r.planHoldDays, r.maxHoldDays);
+  return r;
+}
+
+/** Why a stock may not be held under Karthik's rules, or null. */
+export function banReason(r: Rules, symbol: string, sector: string, source?: string): string | null {
+  const name = sector.replace(/_/g, " ");
+  if (r.sellSymbols.includes(symbol) || r.bannedSymbols.includes(symbol)) return "Karthik has ruled out this stock";
+  if (r.bannedSectors.includes(sector)) return `Karthik has ruled out the ${name} sector`;
+  if (r.onlySymbols.length && !r.onlySymbols.includes(symbol)) return "Karthik has limited the pilot to other stocks";
+  if (r.onlySectors.length && !r.onlySectors.includes(sector)) return `Karthik has limited the pilot to other sectors, not ${name}`;
+  if (source && r.bannedSources.some((b) => source.includes(b))) return `Karthik has ruled out ${source} as a source`;
+  return null;
+}
+
+/** Holdings to sell because a new rule allows fewer stocks or needs more cash. The weakest go first. */
+export function surplus(r: Rules, positions: Position[], equity: number, cash: number): Record<string, string> {
+  const out: Record<string, string> = {};
+  let count = positions.length, have = cash;
+  for (const p of [...positions].sort((a, b) => a.price / a.avgEntry - b.price / b.avgEntry)) {
+    if (count > r.maxPositions) out[p.symbol] = `Karthik's limit is now ${r.maxPositions} stocks at a time`;
+    else if (r.cashReservePct > DEFAULT_RULES.cashReservePct && have < (equity * (r.cashReservePct - 0.5)) / 100) out[p.symbol] = `Karthik now wants at least ${r.cashReservePct}% kept in cash`;
+    else continue;
+    count -= 1; have += p.marketValue;
+  }
+  return out;
+}
 
 export const OPEN_WAIT_MIN = 10; // no buys in the first minutes: prices are erratic
 export const CLOSE_WAIT_MIN = 15; // no buys this close to the end of the day
 export const PLANNED_EXIT_AFTER_MIN = 60; // on the planned exit day, sell this long after the open
 export const MAX_MOVE_SINCE_NEWS_PCT = 4;
-export const MIN_PRICE = 5;
 export const MIN_DOLLAR_VOLUME = 20_000_000;
 
 const round2 = (n: number) => Math.round(n * 100) / 100;
@@ -88,10 +128,15 @@ export function exitCall(t: Trade, p: Position, rules: Rules, equity: number, cl
   const held = t.entryDate ? tradingDaysHeld(t.entryDate, today, calendar) : 1;
   const all = (reason: string): ExitCall => ({ qty: p.qty, kind: "sell", reason });
   if (rules.closeAll) return all("Karthik asked for every position to be closed");
-  if (held >= rules.maxHoldDays) return all(`Trading day ${held} of a ${rules.maxHoldDays}-day limit, so it must be sold`);
+  if (rules.sellSymbols.includes(t.symbol)) return all("Karthik asked for this stock to be sold");
+  const ban = rules.sellBanned ? banReason(rules, t.symbol, t.sector) : null;
+  if (ban) return all(`${ban} and asked for holdings to be sold`);
+  // With a one-day limit, the sale waits until shortly before the close of the buying day.
+  const sameDay = rules.maxHoldDays === 1 && held === 1 && day && Date.parse(day.close) - Date.parse(clock.now) > 45 * 60000;
+  if (held >= rules.maxHoldDays && !sameDay) return all(`Trading day ${held} of a ${rules.maxHoldDays}-day limit, so it must be sold`);
   if (endDate && day && (today > endDate || (today === endDate && Date.parse(day.close) - Date.parse(clock.now) <= 45 * 60000)))
     return all("The pilot is ending, so every position is closed");
-  if (held >= rules.planHoldDays && day && Date.parse(clock.now) - Date.parse(day.open) >= PLANNED_EXIT_AFTER_MIN * 60000)
+  if (held >= rules.planHoldDays && !sameDay && day && Date.parse(clock.now) - Date.parse(day.open) >= PLANNED_EXIT_AFTER_MIN * 60000)
     return all(`Planned exit on trading day ${held}: the news should be in the price by now`);
   const weight = (p.marketValue / equity) * 100;
   if (weight > trimAtPct(rules)) {
