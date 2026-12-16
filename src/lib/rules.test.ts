@@ -17,8 +17,8 @@ test("three trading days skip the weekend", () => {
   assert.equal(tradingDaysHeld("2026-12-18", "2026-12-21", cal), 2);
   assert.equal(tradingDaysHeld("2026-12-18", "2026-12-22", cal), 3);
 });
-test("normal buy is about 7% and never above 8%", () => {
-  assert.ok(size() * 100 <= 7000 && size() * 100 > 6800);
+test("normal buy is about 6% and never above 8%", () => {
+  assert.ok(size() * 100 <= 6000 && size() * 100 > 5800);
   assert.ok(size({ rules: { ...R, targetPositionPct: 50 } }) * 100 <= 8000);
 });
 test("a tighter limit from Karthik shrinks buys", () => {

@@ -1,3 +1,4 @@
+import { isListingPage } from "./news";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { FakeBroker, fakeJudge } from "./fake";
@@ -84,15 +85,15 @@ test("a missing stop-loss is put back", async () => {
 test("a holding near 10% is trimmed and protected again", async () => {
   const s = setup(); s.broker.addNews("AAA"); await runTick(s);
   await edit(s, { target: 500, entryAt: ago(120000) });
-  s.broker.price.AAA = 150; await runTick(s);
-  assert.ok((s.broker.held.AAA.qty * 150) / (await s.broker.account()).equity < 0.08);
+  s.broker.price.AAA = 170; await runTick(s);
+  assert.ok((s.broker.held.AAA.qty * 170) / (await s.broker.account()).equity < 0.08);
   assert.equal((await trades(s))[0].status, "open"); assert.equal(waiting(s.broker, "AAA").length, 2);
 });
 
-test("never more than ten stocks, and the cash reserve is kept", async () => {
-  const s = setup(); for (let i = 0; i < 16; i++) s.broker.addNews(`S${i}`);
+test("never more than fifteen stocks, and the cash reserve is kept", async () => {
+  const s = setup(); for (let i = 0; i < 20; i++) s.broker.addNews(`S${i}`);
   for (let i = 0; i < 8; i++) await runTick(s);
-  assert.equal((await s.broker.positions()).length, 10); assert.ok(s.broker.cash > 5000);
+  assert.equal((await s.broker.positions()).length, 15); assert.ok(s.broker.cash > 5000);
 });
 
 test("late, weak, invented or bad news is refused, with the reason kept", async () => {
@@ -110,6 +111,11 @@ test("late, weak, invented or bad news is refused, with the reason kept", async 
     assert.equal(s.broker.calls.buy, 0, name);
     assert.match((await s.store.list<NewsEvent>("event"))[0].why, want, name);
   }
+});
+
+test("a link to a list of headlines is never a reason to buy", () => {
+  for (const u of ["https://x.com/theme/ai-semiconductors/", "https://x.com/tag/chips", "https://x.com/"]) assert.ok(isListingPage(u), u);
+  for (const u of ["https://www.nasdaq.com/articles/jabil-boosts-fy27-outlook", "https://x.com/topics/chips/2026/jabil-raises-outlook", "https://x.com/sectors/jabil-raises-full-year-outlook", "https://x.com/?p=123"]) assert.ok(!isListingPage(u), u);
 });
 
 test("if the AI fails, articles wait and are read on the next run", async () => {

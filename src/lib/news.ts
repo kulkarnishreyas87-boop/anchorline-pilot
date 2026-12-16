@@ -21,9 +21,15 @@ export function namesCompany(a: Article, symbol: string, company: string): boole
   return (w[0].length > 2 || w.length === 1) && !GENERIC.has(w[0]) && text.includes(` ${w[0]} `);
 }
 
+/** A topic, tag or front page: its contents change, so it can never show the reason for a trade. */
+export function isListingPage(url: string): boolean {
+  try { const p = new URL(url).pathname.toLowerCase().replace(/\/+$/, ""); return p === "" && !new URL(url).search || /\/(themes?|topics?|tags?|category|categories|sectors?)\/[^/-]+(-[^/-]+){0,2}$/.test(p); } catch { return true; }
+}
+
 export function dropReason(a: Article, nowMs: number, sinceMs: number): string | null {
   const t = Date.parse(a.publishedAt);
   if (!a.url || !/^https?:\/\//i.test(a.url)) return "No link to the news";
+  if (isListingPage(a.url)) return "The link opens a list of headlines, not the article itself";
   if (!Number.isFinite(t) || t > nowMs + 60000) return "Publication time is missing or in the future";
   if (t < sinceMs) return "Too old";
   if (a.symbols.length === 0) return "Not about a listed stock";

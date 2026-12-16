@@ -3,7 +3,7 @@ import type { Account, Clock, ListField, Position, RuleChange, Rules, Trade, Tra
 /** Every limit in the pilot lives here as plain code. The AI never sees or sets any of it. */
 
 export const DEFAULT_RULES: Rules = {
-  version: 1, maxPositionPct: 10, targetPositionPct: 7, maxPositions: 10, cashReservePct: 5,
+  version: 1, maxPositionPct: 10, targetPositionPct: 6, maxPositions: 15, cashReservePct: 5,
   maxHoldDays: 3, planHoldDays: 2, bannedSymbols: [], bannedSectors: [], paused: false, closeAll: false,
   minSources: 1, scoreBar: 0.65, notes: [],
   bannedSources: [], onlySymbols: [], onlySectors: [], sellSymbols: [], sellBanned: false, stopLossPct: null, maxBuysPerDay: null, minPrice: 5,
