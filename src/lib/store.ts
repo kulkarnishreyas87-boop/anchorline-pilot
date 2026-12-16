@@ -40,7 +40,7 @@ let ready: Promise<void> | null = null;
 async function db(): Promise<Pool> {
   if (!pool) {
     const { Pool } = await import("pg");
-    pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 4 });
+    pool = new Pool({ connectionString: process.env.DATABASE_URL?.trim().replace(/^["']|["']$/g, ""), max: 4 });
     pool.on("error", (e) => console.error("database connection dropped:", e.message));
   }
   const p = pool;

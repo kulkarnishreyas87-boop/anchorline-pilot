@@ -11,7 +11,7 @@ export async function POST(req: Request) {
   if (!secret || given.length !== want.length || !timingSafeEqual(given, want)) return Response.json({ ok: false }, { status: 401 });
   const theirs = (await req.json()) as Record<string, string>;
   return Response.json(Object.fromEntries(NAMES.map((n) => {
-    const v = process.env[n]?.trim();
+    const v = process.env[n]?.trim().replace(/^["']|["']$/g, ""); // a pasted value may keep its quotes
     return [n, !v ? "missing" : createHmac("sha256", secret).update(`${n}:${v}`).digest("hex") === theirs[n] ? "ok" : "different"];
   })));
 }
