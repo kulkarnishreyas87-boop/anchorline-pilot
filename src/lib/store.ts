@@ -67,3 +67,9 @@ export class PgStore implements Store {
   }
   async unlock(name: string, token: string) { await (await db()).query(`DELETE FROM locks WHERE name=$1 AND token=$2`, [`${this.mode}:${name}`, token]); }
 }
+
+/** Portfolio value once an hour, oldest first, for the charts. */
+export async function equityByHour(mode: string): Promise<{ at: string; equity: number }[]> {
+  const r = await (await db()).query(`SELECT * FROM (SELECT DISTINCT ON (date_trunc('hour', created_at)) created_at, doc->>'at' AS at, (doc->>'equity')::float8 AS equity FROM docs WHERE kind='snapshot' AND mode=$1 ORDER BY date_trunc('hour', created_at) DESC, created_at DESC LIMIT 500) x ORDER BY created_at`, [mode]);
+  return r.rows.map((x) => ({ at: x.at, equity: x.equity }));
+}
