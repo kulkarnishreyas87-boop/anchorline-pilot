@@ -11,7 +11,7 @@ An unattended system for a family office. It reads US company news, places **pap
 
 ```mermaid
 flowchart TD
-  T[Timer, every 5 minutes] --> K[POST /api/tick]
+  T[Timer, every 5 minutes] --> K[POST /api/timer]
   K --> I[1. Read Karthik's emails and update the rules]
   I --> S[2. Match records to Alpaca: orders, fills, holdings]
   S --> X[3. Sell first: time limit, new rules, oversized holdings, missing stop-loss]
@@ -55,6 +55,7 @@ News arrives through Alpaca's feed. Trust is kept for each **publisher** and eac
 | AI or news down | No new buys. Sales, stop-losses and reports continue |
 | Order reply lost | The order is looked up by its own ID before anything else is done |
 | Two runs at once | A lock lets only one work |
+| Someone else calls the timer address | It takes no input, returns no data and starts at most one run every 4 minutes |
 | Timer stops | Stop-losses stay at Alpaca, and the dashboard shows when the system last checked in |
 
 ## Known limits
