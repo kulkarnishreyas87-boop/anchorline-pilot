@@ -30,7 +30,7 @@ flowchart TD
 
 | Rule | How |
 |---|---|
-| No stock above 10% | Buys about 7%, never above 8%. Trimmed at 9.5% |
+| No stock above 10% | Buys about 6%, up to 15 stocks, never above 8%. Trimmed at 9.5% |
 | Sold within three trading days | Planned sale on day 2, forced on day 3, counted on the New York calendar |
 | Never out of cash | 5% reserve, sized from cash only, waiting orders counted, no borrowing |
 | A reason for every trade | Saved before the order is sent, with the article, link and quote |
