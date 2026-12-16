@@ -73,3 +73,19 @@ export async function equityByHour(mode: string): Promise<{ at: string; equity: 
   const r = await (await db()).query(`SELECT * FROM (SELECT DISTINCT ON (date_trunc('hour', created_at)) created_at, doc->>'at' AS at, (doc->>'equity')::float8 AS equity FROM docs WHERE kind='snapshot' AND mode=$1 ORDER BY date_trunc('hour', created_at) DESC, created_at DESC LIMIT 500) x ORDER BY created_at`, [mode]);
   return r.rows.map((x) => ({ at: x.at, equity: x.equity }));
 }
+
+/** Every recorded portfolio value, oldest first, for the live chart. */
+export async function equityPoints(mode: string): Promise<[number, number][]> {
+  const r = await (await db()).query(`SELECT doc->>'at' AS at, (doc->>'equity')::float8 AS equity FROM docs WHERE kind='snapshot' AND mode=$1 ORDER BY created_at DESC LIMIT 1500`, [mode]);
+  return r.rows.map((x): [number, number] => [Date.parse(x.at), x.equity]).sort((a, b) => a[0] - b[0]);
+}
+/** How many articles came in, how many the AI read, and how many passed. */
+export async function newsCounts(mode: string): Promise<{ seen: number; read: number; passed: number }> {
+  const r = await (await db()).query(`SELECT count(*)::int AS seen, count(*) FILTER (WHERE jsonb_typeof((doc->'verdict')::jsonb)='object')::int AS read, count(*) FILTER (WHERE doc->>'status' IN ('candidate','used'))::int AS passed FROM docs WHERE kind='event' AND mode=$1`, [mode]);
+  return r.rows[0];
+}
+/** Only the articles behind the given trades. */
+export async function eventsById<T>(mode: string, ids: string[]): Promise<T[]> {
+  if (!ids.length) return [];
+  return (await (await db()).query(`SELECT doc FROM docs WHERE kind='event' AND mode=$1 AND id = ANY($2)`, [mode, ids])).rows.map((x) => x.doc as T);
+}
