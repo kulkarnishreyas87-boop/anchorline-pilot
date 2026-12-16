@@ -151,3 +151,11 @@ test("overnight news is read before the open, then bought once trading starts", 
   await runTick(s); assert.equal((await s.store.list<NewsEvent>("event"))[0].status, "candidate"); assert.equal(s.broker.calls.buy, 0);
   s.broker.isOpen = true; await runTick(s); assert.equal(s.broker.calls.buy, 1);
 });
+
+test("if the news feed stalls, articles it publishes late are still read", async () => {
+  const s = setup(); const asked: number[] = [], news = s.broker.news.bind(s.broker);
+  s.broker.news = (async (since: string) => { asked.push(Date.parse(since)); return news(); }) as typeof s.broker.news;
+  s.broker.addNews("AAA", { publishedAt: ago(90 * 60000) });
+  await runTick(s); await runTick(s);
+  assert.ok(asked[1] <= Date.now() - 119 * 60000, "asks again from before the newest article");
+});

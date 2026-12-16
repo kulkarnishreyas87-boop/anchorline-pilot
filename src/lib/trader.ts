@@ -261,7 +261,9 @@ class Cycle {
         save.push({ id: a.id, article: why ? { ...a, content: "" } : a, verdict: null, status: why ? "rejected" : "queued", why: why ?? "Waiting to be read", seenAt: asked });
       }
       await Promise.all(save.map((e) => this.s.add("event", e)));
-      await this.s.put("meta", { id: "news", at: asked });
+      // Continue from the newest article, not from now: if the feed stalls, what it publishes late is still picked up.
+      const newest = all.map((x) => new Date(x.publishedAt).toISOString()).sort().at(-1);
+      if (newest) await this.s.put("meta", { id: "news", at: newest });
     } catch (e) { this.note(`News unavailable: ${(e as Error).message.slice(0, 150)}`); }
 
     const queue = (await this.s.list<NewsEvent>("event", 4000)).filter((e) => e.status === "queued" && Date.parse(e.article.publishedAt) >= since)
