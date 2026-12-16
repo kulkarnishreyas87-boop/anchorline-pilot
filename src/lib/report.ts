@@ -57,11 +57,11 @@ export async function buildReport(s: Store, date: string, since: string, startEq
   section("Sold, and how those trades turned out", sold.map((t) => `- ${t.symbol}: sold at ${usd(t.exitPrice ?? 0)}, ${signed(t.pnl ?? 0)} (${t.pnlPct}%). ${t.exitReason}. Bought on: "${t.headline}" ${t.url}`));
   const trims = decisions.filter((d) => d.action === "trim" && after(d.at));
   section("Reduced", trims.map((d) => `- ${d.symbol}: ${d.why}`));
-  section("Still holding", held.map((t) => {
-    const p = snap?.positions.find((x) => x.symbol === t.symbol);
-    const change = p && t.entryPrice ? ((p.price - t.entryPrice) / t.entryPrice) * 100 : null;
-    return `- ${t.symbol}: ${p?.qty ?? t.qty - t.soldQty} shares${change === null ? "" : `, ${change < 0 ? "down" : "up"} ${Math.abs(change).toFixed(1)}% since buying`}. Stop-loss at ${usd(t.stop)}.`;
-  }));
+  // One line, so the email stays short. Each holding's stop-loss and reason are on the dashboard.
+  section(`Still holding ${plural(held.length, "stock")}`, held.length ? [held.map((t) => {
+    const p = snap?.positions.find((x) => x.symbol === t.symbol), change = p && t.entryPrice ? ((p.price - t.entryPrice) / t.entryPrice) * 100 : null;
+    return change === null ? t.symbol : `${t.symbol} ${change < 0 ? "down" : "up"} ${Math.abs(change).toFixed(1)}%`;
+  }).join(", ") + (snap ? " since buying." : ".")] : []);
   section("What we learned", trust.flatMap((t) => {
     const h = t.history.filter((x) => after(x.at));
     if (!h.length) return [];
