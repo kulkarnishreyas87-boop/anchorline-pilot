@@ -7,7 +7,7 @@ import { AlpacaBroker } from "../src/lib/alpaca";
 import { fakeJudge } from "../src/lib/fake";
 import { MemoryStore } from "../src/lib/store";
 import { runTick } from "../src/lib/trader";
-import type { Trade } from "../src/lib/types";
+import type { NewsEvent, Trade } from "../src/lib/types";
 
 async function main() {
   const { ALPACA_TEST_KEY_ID: key, ALPACA_TEST_SECRET: secret, ALPACA_GRADED_KEY_ID: graded } = process.env;
@@ -22,11 +22,14 @@ async function main() {
   if (!clock.isOpen) return console.log("The order test needs the market to be open.");
   if ((await broker.positions()).some((p) => p.symbol === symbol)) throw new Error(`${symbol} is already held, pick another symbol`);
 
-  broker.news = async () => [{ id: `rehearsal-${Date.now()}`, source: "rehearsal", headline: `${symbol} wins a record five-year supply contract`, summary: "", content: "", url: "https://example.com/rehearsal", symbols: [symbol], publishedAt: new Date(Date.now() - 5 * 60000).toISOString() }];
+  const name = (await broker.companies()).get(symbol);
+  if (!name) throw new Error(`${symbol} is not a US-listed company`);
+  broker.news = async () => [{ id: `rehearsal-${Date.now()}`, source: "rehearsal", headline: `${name} (${symbol}) wins a record five-year supply contract`, summary: "", content: "", url: "https://example.com/", symbols: [symbol], publishedAt: new Date(Date.now() - 5 * 60000).toISOString() }];
   const deps = { broker, store: new MemoryStore(), judge: fakeJudge() };
   const show = async (label: string, r: unknown) => {
     const [t] = await deps.store.list<Trade>("trade");
     console.log(`\n${label}`, JSON.stringify(r), t && { status: t.status, qty: t.qty, entry: t.entryPrice, exit: t.exitPrice, why: t.exitReason });
+    for (const e of await deps.store.list<NewsEvent>("event")) console.log("news:", e.status, "-", e.why);
     console.log("waiting orders:", (await broker.orders({ status: "open", symbol })).map((o) => `${o.side} ${o.type} ${o.qty} ${o.status}`));
     return t;
   };
