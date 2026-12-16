@@ -44,6 +44,7 @@ const READ_SCHEMA = {
 /** Real email through Resend, read by Gemini. Returns null when email isn't set up for this account. */
 export function mailFromEnv(mode: Mode, store: Store): MailDeps | null {
   const address = process.env.PILOT_EMAIL?.trim(), principal = (mode === "GRADED" ? process.env.KARTHIK_EMAIL : process.env.TEST_KARTHIK_EMAIL)?.trim();
+  const inbox = process.env.PILOT_INBOX?.trim() || undefined;
   if (!address || !principal || !process.env.RESEND_API_KEY) return null;
   const ask = async (purpose: string, system: string, prompt: string, schema: unknown) => {
     const { data, call } = await gemini(purpose, system, prompt, schema);
@@ -51,7 +52,7 @@ export function mailFromEnv(mode: Mode, store: Store): MailDeps | null {
     return data;
   };
   return {
-    address, principal,
+    address, inbox, principal,
     async list(since) {
       const out = [];
       let next = "";
@@ -70,7 +71,7 @@ export function mailFromEnv(mode: Mode, store: Store): MailDeps | null {
     async send(m) {
       await resend("", {
         method: "POST", headers: { "Idempotency-Key": `${mode}-${m.key}`.slice(0, 256) },
-        body: JSON.stringify({ from: `Anchorline Pilot <${address}>`, to: [m.to], subject: m.subject, text: m.text, ...(m.inReplyTo ? { headers: { "In-Reply-To": m.inReplyTo, References: m.inReplyTo } } : {}) }),
+        body: JSON.stringify({ from: `Anchorline Pilot <${address}>`, to: [m.to], subject: m.subject, text: m.text, ...(inbox ? { reply_to: inbox } : {}), ...(m.inReplyTo ? { headers: { "In-Reply-To": m.inReplyTo, References: m.inReplyTo } } : {}) }),
       });
     },
     async read(text, subject, now, rules) {

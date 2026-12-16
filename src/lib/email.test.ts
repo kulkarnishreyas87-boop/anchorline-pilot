@@ -177,3 +177,14 @@ test("the report still goes out when trading fails, and edited figures are check
   assert.match(r.error!, /trading/); assert.equal(t.sent.length, 1);
   assert.equal(sameFigures("up 5% to $100,420", "Up 5%"), true); assert.equal(sameFigures("up 5%", "up 6%"), false);
 });
+
+test("Mail to a separate receiving address is followed, and other mail in that account is left alone", async () => {
+  const t = setup(() => reading({ changes: [ch("maxPositionPct", "5%")] }));
+  t.s.mail.inbox = "anchorline@box.test";
+  t.post("For another project.", { to: ["glowleaf@box.test"] }); await tick(t);
+  assert.equal(replies(t).length, 0);
+  t.post("No more than 5% in any stock.", { to: ["Anchorline <Anchorline@box.test>"] }); await tick(t);
+  assert.equal((await t.rules()).maxPositionPct, 5); assert.equal(replies(t).length, 1);
+  t.post("Our own mail.", { from: "anchorline@box.test", to: [ME] }); await tick(t);
+  assert.equal(replies(t).length, 1);
+});

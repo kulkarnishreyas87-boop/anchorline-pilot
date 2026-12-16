@@ -18,7 +18,8 @@ export type FullMail = { text: string; messageId: string | null; headers: Record
 export type OutMail = { to: string; subject: string; text: string; key: string; inReplyTo?: string | null };
 
 export type MailDeps = {
-  address: string; // the pilot's own address
+  address: string; // the address the pilot sends from
+  inbox?: string; // where it receives, if that is a different address
   principal: string; // the only address whose instructions count
   list(since: string): Promise<ListedMail[]>;
   get(id: string): Promise<FullMail>;
@@ -146,7 +147,8 @@ const re = (s: string) => (/^re:/i.test(s) ? s : `Re: ${s || "your message"}`);
 /** Collects new mail, files it, then deals with everything still waiting. Nothing is lost if a run fails half-way. */
 export async function handleInbox(store: Store, d: MailDeps, notes: string[]): Promise<void> {
   const listed = await d.list(new Date(Date.now() - 3 * DAY).toISOString()).catch((e) => { notes.push(`Inbox unavailable: ${e.message.slice(0, 150)}`); return [] as ListedMail[]; });
-  const mine = listed.filter((m) => m.to.some((t) => bare(t) === d.address.toLowerCase()) && bare(m.from) !== d.address.toLowerCase());
+  const own = [d.address, d.inbox ?? d.address].map(bare);
+  const mine = listed.filter((m) => m.to.some((t) => own.includes(bare(t))) && !own.includes(bare(m.from)));
   const known = await store.known("email", mine.map((m) => m.id));
   for (const m of mine.filter((x) => !known.has(x.id)).sort((a, b) => a.at.localeCompare(b.at)))
     await store.add<InMail>("email", { id: m.id, at: m.at, from: m.from, subject: m.subject, text: null, messageId: m.messageId, auto: false, spoofed: false, status: "waiting", tries: 0, outcome: null, reply: null, replied: false, trusted: bare(m.from) === d.principal.toLowerCase() });
