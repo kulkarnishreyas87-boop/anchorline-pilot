@@ -61,17 +61,18 @@ export function mailFromEnv(mode: Mode, store: Store): MailDeps | null {
         for (const m of r.data ?? []) out.push({ id: m.id, at: new Date(m.created_at).toISOString(), from: m.from ?? "", to: [...(m.to ?? []), ...(m.cc ?? []), ...(m.bcc ?? [])], subject: m.subject ?? "", messageId: m.message_id ?? null });
         next = r.data?.at(-1)?.id;
         if (!r.has_more || !next) break;
+        if (page === 4) console.error("inbox: more mail than one run can list");
       }
       return out;
     },
     async get(id) {
       const m = await resend(`/receiving/${encodeURIComponent(id)}`);
-      return { text: m.text?.trim() ? m.text : fromHtml(m.html ?? ""), messageId: m.message_id ?? null, headers: m.headers ?? {}, dmarc: m.authentication?.dmarc ?? null };
+      return { text: m.text?.trim() ? m.text : fromHtml(m.html ?? ""), messageId: m.message_id ?? null, headers: m.headers ?? {}, dmarc: m.authentication?.dmarc ?? null, receivedFor: m.received_for ?? [] };
     },
     async send(m) {
       await resend("", {
         method: "POST", headers: { "Idempotency-Key": `${mode}-${m.key}`.slice(0, 256) },
-        body: JSON.stringify({ from: `Anchorline Pilot <${address}>`, to: [m.to], subject: m.subject, text: m.text, ...(inbox ? { reply_to: inbox } : {}), ...(m.inReplyTo ? { headers: { "In-Reply-To": m.inReplyTo, References: m.inReplyTo } } : {}) }),
+        body: JSON.stringify({ from: `Anchorline Pilot <${address}>`, to: m.to.split(",").map((x) => x.trim()).filter(Boolean), subject: m.subject, text: m.text, ...(inbox ? { reply_to: inbox } : {}), ...(m.inReplyTo ? { headers: { "In-Reply-To": m.inReplyTo, References: m.inReplyTo } } : {}) }),
       });
     },
     async read(text, subject, now, rules) {

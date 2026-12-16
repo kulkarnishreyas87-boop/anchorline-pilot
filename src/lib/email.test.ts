@@ -188,3 +188,41 @@ test("Mail to a separate receiving address is followed, and other mail in that a
   t.post("Our own mail.", { from: "anchorline@box.test", to: [ME] }); await tick(t);
   assert.equal(replies(t).length, 1);
 });
+
+// Ways a real email could be lost, learned from the mid-term build.
+const cap = (n: string) => reading({ changes: [ch("maxPositionPct", n)] });
+test("the same person is recognised with capitals, a +tag, or Gmail dots, but a lookalike is not", async () => {
+  const t = setup(() => cap("5")); t.s.mail.principal = "karthik.r@gmail.com, squad@desk.test";
+  for (const from of ["Karthik <KarthikR+pilot@GoogleMail.com>", "SQUAD@desk.test"]) t.post("5% each.", { from });
+  t.post("5% each.", { from: "karthik.r@gmail.com.evil.test" }); t.post("5% each.", { from: "squad@desk.test <x@evil.test>" });
+  await tick(t);
+  assert.deepEqual((await t.s.store.list<InMail>("email")).map((m) => m.trusted).sort(), [false, false, true, true]);
+  assert.ok(replies(t).some((m) => m.to === "squad@desk.test"), "the reply goes to whoever wrote");
+});
+test("an instruction below the quote, or only in the subject, is read", async () => {
+  assert.equal(newestPart("On Wed, Pilot wrote:\n> Report\n> Max 10%\n\nKeep it to 5%."), "Keep it to 5%.");
+  assert.equal(newestPart("On Wed, Pilot wrote:\nReport without marks"), "");
+  const seen: string[] = [], t = setup((x) => { seen.push(x); return cap("5"); });
+  t.post("", { subject: "No more than 5% in any stock" }); await tick(t);
+  assert.deepEqual(seen, ["No more than 5% in any stock"]); assert.equal((await t.rules()).maxPositionPct, 5);
+});
+test("Karthik's email is read even if a script sent it or the AI calls it automatic", async () => {
+  const t = setup(() => ({ ...cap("5"), kind: "automatic" }));
+  t.post("5% each.", { headers: { "Auto-Submitted": "auto-generated" } }); await tick(t);
+  assert.equal((await t.rules()).maxPositionPct, 5); assert.equal(replies(t).length, 1);
+});
+test("a pile of unreadable mail can't hold Karthik up, and his is never given up on", async () => {
+  let down = true; const t = setup((x) => (x.startsWith("junk") || down ? null : cap("5")));
+  for (let i = 0; i < 15; i++) t.post(`junk ${i}`, { from: `s${i}@x.test` });
+  t.post("5% each."); await tick(t);
+  const mine = async () => (await t.s.store.list<InMail>("email")).find((m) => m.trusted)!;
+  assert.equal((await mine()).tries, 1);
+  await t.s.store.put("email", { ...(await mine()), tries: 5000 }); await tick(t); assert.equal((await mine()).status, "waiting");
+  down = false; await tick(t); assert.equal((await t.rules()).maxPositionPct, 5);
+});
+test("a blind copy is found, and replies say where to write", async () => {
+  const t = setup(() => cap("5")); t.s.mail.inbox = "anchorline@box.test";
+  t.post("5% each.", { to: ["someone@else.test"], receivedFor: ["anchorline@box.test"] });
+  t.post("For another project.", { to: ["glowleaf@box.test"], receivedFor: ["glowleaf@box.test"] }); await tick(t);
+  assert.equal((await t.s.store.list("email")).length, 1); assert.match(replies(t)[0].text, /write to anchorline@box\.test/);
+});

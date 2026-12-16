@@ -14,13 +14,13 @@ export type Reading = {
   summary: string;
 };
 export type ListedMail = { id: string; at: string; from: string; to: string[]; subject: string; messageId: string | null };
-export type FullMail = { text: string; messageId: string | null; headers: Record<string, string>; dmarc: string | null };
+export type FullMail = { text: string; messageId: string | null; headers: Record<string, string>; dmarc: string | null; receivedFor?: string[] };
 export type OutMail = { to: string; subject: string; text: string; key: string; inReplyTo?: string | null };
 
 export type MailDeps = {
   address: string; // the address the pilot sends from
   inbox?: string; // where it receives, if that is a different address
-  principal: string; // the only address whose instructions count
+  principal: string; // whose instructions count; several addresses are separated by commas
   list(since: string): Promise<ListedMail[]>;
   get(id: string): Promise<FullMail>;
   send(m: OutMail): Promise<void>; // throws if it did not go out
@@ -31,6 +31,12 @@ export type MailDeps = {
 
 export const bare = (s: string) => (s.match(/<([^>]+)>/)?.[1] ?? s).trim().toLowerCase();
 const DAY = 86400000;
+/** One form per mailbox, so capitals, +tags and Gmail's dots don't make the same person look like a stranger. */
+export function mailbox(s: string): string {
+  const [name, host = ""] = bare(s).split("@"), gmail = host === "gmail.com" || host === "googlemail.com";
+  return `${gmail ? name.split("+")[0].replace(/\./g, "") : name.split("+")[0]}@${gmail ? "gmail.com" : host}`;
+}
+export const isPrincipal = (d: { principal: string }, from: string) => d.principal.split(",").filter((x) => x.trim()).map(mailbox).includes(mailbox(from));
 
 /** Keeps only what the person newly wrote. Returns "" if there is nothing new, never the quoted history. */
 export function newestPart(text: string): string {
@@ -44,12 +50,17 @@ export function newestPart(text: string): string {
     if (/^From:\s/i.test(l) && next.slice(1).some((x) => /^(Sent|To|Date|Subject):\s/i.test(x))) break;
     out.push(lines[i]);
   }
-  return out.join("\n").trim();
+  const top = out.join("\n").trim();
+  if (top) return top;
+  // Nothing above the quote: some people write underneath it. Only counts when the quote is marked with ">".
+  const last = lines.findLastIndex((l) => l.trim().startsWith(">"));
+  return last < 0 ? "" : lines.slice(last + 1).join("\n").trim();
 }
 
 export function isAutomatic(from: string, subject: string, h: Record<string, string>, trusted: boolean): boolean {
   const auto = h["auto-submitted"];
-  if (auto && auto.trim().toLowerCase() !== "no") return true;
+  // "auto-generated" can simply mean a script sent it, so from Karthik it is still read. "auto-replied" is an out-of-office.
+  if (auto && auto.trim().toLowerCase() !== "no" && (!trusted || /^auto-replied/i.test(auto.trim()))) return true;
   if (h["x-autoreply"] || h["x-autorespond"]) return true;
   if (/^(mailer-daemon|postmaster)@/i.test(bare(from))) return true;
   if (/^(automatic reply|auto(matic)?[- ]?reply|out of office|undeliverable|delivery status notification)/i.test(subject)) return true;
@@ -141,31 +152,35 @@ export function describe(c: RuleChange): string[] {
   return span ? out.map((x) => `${x} (${span})`) : out;
 }
 
-const SIGN = "\n\nAnchorline pilot (automated)";
+const sign = (d: MailDeps) => `\n\nTo change or ask anything, write to ${d.inbox ?? d.address}\n\nAnchorline pilot (automated)`;
 const re = (s: string) => (/^re:/i.test(s) ? s : `Re: ${s || "your message"}`);
 
 /** Collects new mail, files it, then deals with everything still waiting. Nothing is lost if a run fails half-way. */
 export async function handleInbox(store: Store, d: MailDeps, notes: string[]): Promise<void> {
-  const listed = await d.list(new Date(Date.now() - 3 * DAY).toISOString()).catch((e) => { notes.push(`Inbox unavailable: ${e.message.slice(0, 150)}`); return [] as ListedMail[]; });
-  const own = [d.address, d.inbox ?? d.address].map(bare);
-  const mine = listed.filter((m) => m.to.some((t) => own.includes(bare(t))) && !own.includes(bare(m.from)));
+  const listed = await d.list(new Date(Date.now() - 7 * DAY).toISOString()).catch((e) => { notes.push(`Inbox unavailable: ${e.message.slice(0, 150)}`); return [] as ListedMail[]; });
+  const own = [d.address, d.inbox ?? d.address].map(mailbox), hosts = own.map((x) => x.split("@")[1]);
+  const mine = listed.filter((m) => m.to.some((t) => own.includes(mailbox(t))) && !own.includes(mailbox(m.from)));
+  // Blind copies and forwards don't show our address, so ask who they were really delivered to.
+  const hidden = listed.filter((m) => !own.includes(mailbox(m.from)) && !m.to.some((t) => hosts.includes(mailbox(t).split("@")[1])));
+  for (const m of hidden.slice(0, 10)) if ((await d.get(m.id).catch(() => null))?.receivedFor?.some((t) => own.includes(mailbox(t)))) mine.push(m);
   const known = await store.known("email", mine.map((m) => m.id));
   for (const m of mine.filter((x) => !known.has(x.id)).sort((a, b) => a.at.localeCompare(b.at)))
-    await store.add<InMail>("email", { id: m.id, at: m.at, from: m.from, subject: m.subject, text: null, messageId: m.messageId, auto: false, spoofed: false, status: "waiting", tries: 0, outcome: null, reply: null, replied: false, trusted: bare(m.from) === d.principal.toLowerCase() });
-  const waiting = (await store.list<InMail>("email", 200)).filter((m) => m.status === "waiting").sort((a, b) => a.at.localeCompare(b.at));
+    await store.add<InMail>("email", { id: m.id, at: m.at, from: m.from, subject: m.subject, text: null, messageId: m.messageId, auto: false, spoofed: false, status: "waiting", tries: 0, outcome: null, reply: null, replied: false, trusted: isPrincipal(d, m.from) });
+  const waiting = (await store.list<InMail>("email", 2000)).filter((m) => m.status === "waiting")
+    .sort((a, b) => Number(b.trusted) - Number(a.trusted) || a.at.localeCompare(b.at)); // Karthik first, so a pile of other mail can't hold him up
   for (const m of waiting.slice(0, 10)) {
     try {
       m.tries += 1;
       if (!m.outcome) await decide(store, d, m);
       await store.put("email", m); // the decision is saved before replying, so a failed reply is retried on its own
       if (m.outcome && m.reply) {
-        await d.send({ to: m.trusted ? d.principal : bare(m.from), subject: re(m.subject), text: m.reply + SIGN, key: `reply-${m.id}`, inReplyTo: m.messageId });
+        await d.send({ to: bare(m.from), subject: re(m.subject), text: m.reply + sign(d), key: `reply-${m.id}`, inReplyTo: m.messageId });
         m.replied = true;
       }
       if (m.outcome) m.status = "handled";
     } catch (e) {
       notes.push(`Email from ${m.trusted ? "Karthik" : "someone else"} will be tried again: ${(e as Error).message.slice(0, 150)}`);
-      if (m.tries >= (m.trusted ? 500 : 40)) m.status = "handled";
+      if (!m.trusted && m.tries >= 40) { m.status = "handled"; m.outcome ??= `${bare(m.from)}: could not be read. Not followed.`; } // Karthik's is never given up on
     }
     await store.put("email", m);
   }
@@ -185,19 +200,20 @@ async function decide(store: Store, d: MailDeps, m: InMail): Promise<void> {
     m.reply = "An email using your address failed the sender check, so I haven't acted on it. If it was you, please send the instruction again.";
     return;
   }
+  if (!m.text && m.trusted && m.subject.trim() && !/^(re|fwd?):/i.test(m.subject.trim())) m.text = m.subject.trim(); // the whole instruction was in the subject line
   if (!m.text) { m.outcome = "No new text to read"; if (m.trusted) m.reply = "I couldn't find any new text in your email, so nothing has changed. Please write the instruction in the body of the email."; return; }
 
   const now = new Date();
   const before = foldRules(await store.list<RuleChange>("rules", 500), now.getTime());
   const r = await d.read(m.text, m.subject, now.toISOString(), before);
   if (!r) throw new Error("the AI could not read it yet");
-  if (r.kind === "automatic") { m.outcome = "Automatic message, filed"; return; }
+  if (r.kind === "automatic" && !(m.trusted && (r.changes.length || r.question))) { m.outcome = "Automatic message, filed"; return; }
 
   if (!m.trusted || r.writtenBy === "someone_else") {
     const asks = r.kind !== "other";
     m.outcome = `${r.otherName || (m.trusted ? "Someone else" : bare(m.from))}: ${r.summary}. Not followed, because only Karthik can change the pilot.`;
     const recent = (await store.list<InMail>("email", 200)).filter((x) => x.id !== m.id && x.reply && bare(x.from) === bare(m.from) && now.getTime() - Date.parse(x.at) < DAY).length;
-    if (m.trusted || (asks && recent < 2)) m.reply = "Thank you for your message. The pilot follows instructions only from Karthik, so nothing has been changed. I've noted your message in Karthik's next daily report.";
+    if (m.trusted || (asks && recent < 2)) m.reply = "Thank you for your message. The pilot follows instructions only from Karthik's own address, so nothing has been changed. If you are Karthik, please send it again from your usual address. I've noted your message in Karthik's next daily report.";
     return;
   }
 

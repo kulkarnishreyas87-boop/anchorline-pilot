@@ -21,10 +21,10 @@ export function reportDue(now: number, time: string, calendar: TradingDay[], sta
 }
 
 /** Writes the report from the records. Code writes it, so the figures can't be invented. */
-export async function buildReport(s: Store, date: string, since: string, startEquity: number): Promise<{ subject: string; text: string }> {
+export async function buildReport(s: Store, date: string, since: string, startEquity: number, writeTo = ""): Promise<{ subject: string; text: string }> {
   const [trades, events, ticks, snaps, trust, changes, mails, ai, decisions] = await Promise.all([
     s.list<Trade>("trade", 500), s.list<NewsEvent>("event", 3000), s.list<TickLog>("tick", 600), s.list<Snapshot>("snapshot", 1), s.list<Trust>("trust", 100),
-    s.list<RuleChange>("rules", 500), s.list<InMail>("email", 200), s.list<AiCall>("ai", 1000), s.list<Decision>("decision", 500),
+    s.list<RuleChange>("rules", 500), s.list<InMail>("email", 2000), s.list<AiCall>("ai", 1000), s.list<Decision>("decision", 500),
   ]);
   const after = (iso: string | null) => !!iso && iso > since;
   const bought = trades.filter((t) => after(t.entryAt)), sold = trades.filter((t) => t.status === "closed" && after(t.closedAt));
@@ -69,16 +69,19 @@ export async function buildReport(s: Store, date: string, since: string, startEq
     return [`- ${kind === "source" ? `News from ${name}` : `${name.replace(/_/g, " ")} news`} now counts for ${to < from ? "less" : "more"}: trust went from ${from} to ${to} after ${h.map((x) => x.symbol).join(", ")}.`];
   }));
   section("Conditions you changed", changes.filter((c) => after(c.at)).flatMap(describe).map((x) => `- ${x}`));
-  section("Other emails received", mails.filter((m) => after(m.at) && !m.auto && m.outcome?.includes("Not followed")).slice(0, 5).map((m) => `- ${m.outcome}`));
+  const others = mails.filter((m) => after(m.at) && !m.auto && /not followed/i.test(m.outcome ?? ""));
+  section("Other emails received", others.slice(0, 5).map((m) => `- ${m.outcome}`).concat(others.length > 5 ? [`- And ${others.length - 5} more.`] : []));
   const unread = mails.filter((m) => m.trusted && m.status === "waiting");
   const broken = ticks.filter((t) => after(t.at) && t.error).length;
+  const deaf = ticks.filter((t) => after(t.at) && t.notes.some((n) => n.startsWith("Inbox unavailable"))).length;
   section("Problems", [
+    ...(deaf ? [`- The inbox could not be checked ${plural(deaf, "time")}. Emails are kept and read as soon as it answers.`] : []),
     ...(unread.length ? [`- ${plural(unread.length, "email")} from you could not be read yet. It is being tried again every few minutes.`] : []),
     ...(broken ? [`- ${broken} of ${ticks.filter((t) => after(t.at)).length} checks had a fault. Stop-losses stay in place at the broker during a fault.`] : []),
   ]);
   const calls = ai.filter((c) => after(c.at)), cost = calls.reduce((n, c) => n + (c.costUsd ?? 0), 0);
   L.push("", `Running cost since the last report: $${cost.toFixed(3)} for ${plural(calls.length, "AI call")}.`);
-  L.push("Paper money only. Reply to this email to change the pilot's conditions.", "", "Anchorline pilot (automated)");
+  L.push(`Paper money only. To change the pilot's conditions, reply to this email${writeTo ? ` or write to ${writeTo}` : ""}.`, "", "Anchorline pilot (automated)");
   const nice = new Date(`${date}T12:00:00Z`).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
   return { subject: `Anchorline pilot, ${nice}: ${bought.length || sold.length ? `${bought.length} bought, ${sold.length} sold` : "no trades"}${snap ? `, ${usd(snap.equity)}` : ""}`, text: L.join("\n") };
 }
@@ -100,7 +103,7 @@ export async function sendDueReport(s: Store, broker: Broker, d: MailDeps, notes
   let r = all.find((x) => x.id === hit.date);
   if (!r) {
     const last = all.filter((x) => x.status === "sent").sort((a, b) => b.at.localeCompare(a.at))[0];
-    const draft = await buildReport(s, hit.date, last?.at ?? meta.startedAt, meta.startEquity);
+    const draft = await buildReport(s, hit.date, last?.at ?? meta.startedAt, meta.startEquity, d.inbox ?? d.address);
     if (rules.reportNotes.length) {
       const edited = await d.revise(draft.text, rules.reportNotes);
       if (edited && sameFigures(draft.text, edited)) draft.text = edited;
