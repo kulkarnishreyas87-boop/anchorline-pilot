@@ -165,3 +165,17 @@ test("if the news feed stalls, articles it publishes late are still read", async
   await runTick(s); await runTick(s);
   assert.ok(asked[1] <= Date.now() - 119 * 60000, "asks again from before the newest article");
 });
+
+test("on the last day, buying stops two hours before the close and everything is sold in the last 45 minutes", async () => {
+  const s = setup(), today = s.broker.days[4], end = { ...s, endDate: today.date }, closesIn = (min: number) => { today.close = new Date(s.broker.t + min * 60000).toISOString(); };
+  for (const x of ["AAA", "BBB", "CCC"]) s.broker.addNews(x);
+  closesIn(180); await runTick(end);
+  assert.equal(s.broker.calls.buy, 3);
+  s.broker.addNews("DDD"); closesIn(100); const r = (await runTick(end)) as TickLog;
+  assert.equal(s.broker.calls.buy, 3); assert.ok(r.notes.some((n) => /Last hours of the pilot/.test(n)));
+  assert.ok((await trades(s)).every((t) => t.status === "open"));
+  closesIn(40); await runTick(end);
+  const all = await trades(s);
+  assert.equal(all.length, 3); assert.ok(all.every((t) => t.status === "closed" && /pilot is ending/.test(t.exitReason!)));
+  assert.ok(Object.values(s.broker.held).every((p) => p.qty === 0));
+});
