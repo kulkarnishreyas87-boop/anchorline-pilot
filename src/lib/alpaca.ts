@@ -17,6 +17,8 @@ export interface Broker {
   dailyBars(symbols: string[]): Promise<Record<string, Bar[]>>;
   priceAt(symbol: string, at: string): Promise<number | null>;
   news(since: string): Promise<Article[]>;
+  /** Every tradable stock on the main US exchanges, with its company name. */
+  companies(): Promise<Map<string, string>>;
 }
 
 // Paper trading only. There is deliberately no setting that can point this at a live account.
@@ -53,6 +55,12 @@ export function nyInstant(date: string, hhmm: string): string {
   const diff = (mins(hhmm) - mins(shown) + 1440) % 1440;
   return new Date(guess.getTime() + diff * 60000).toISOString();
 }
+
+/** The publisher behind the link. The feed labels every article with its own name, which says nothing about reliability. */
+export function publisher(url: string | null, fallback: string): string {
+  try { return new URL(url!).hostname.replace(/^www\./, "").toLowerCase(); } catch { return (fallback || "unknown").toLowerCase(); }
+}
+let companyCache: { at: number; map: Map<string, string> } | null = null;
 
 export class AlpacaBroker implements Broker {
   constructor(private key: string, private secret: string) {}
@@ -151,16 +159,23 @@ export class AlpacaBroker implements Broker {
   async news(since: string) {
     const out: Article[] = [];
     let token = "";
-    for (let page = 0; page < 6; page++) {
+    for (let page = 0; page < 40; page++) {
       const p = new URLSearchParams({ start: since, sort: "desc", limit: "50", include_content: "true" });
       if (token) p.set("page_token", token);
       const r: J = await this.call(`${DATA}/v1beta1/news?${p}`);
       for (const n of (r.news ?? []) as J[])
-        out.push({ id: `n${n.id}`, source: String(n.source || "unknown").toLowerCase(), headline: stripHtml(n.headline ?? ""), summary: stripHtml(n.summary ?? ""), content: stripHtml(n.content ?? "").slice(0, 2500), url: n.url || null, symbols: n.symbols ?? [], publishedAt: n.created_at });
+        out.push({ id: `n${n.id}`, source: publisher(n.url, n.source), headline: stripHtml(n.headline ?? ""), summary: stripHtml(n.summary ?? ""), content: stripHtml(n.content ?? "").slice(0, 2500), url: n.url || null, symbols: n.symbols ?? [], publishedAt: n.created_at });
       token = r.next_page_token;
-      if (!token) break;
+      if (!token) return out;
     }
     return out;
+  }
+  async companies() {
+    if (companyCache && Date.now() - companyCache.at < 12 * 3600000) return companyCache.map;
+    const list: J[] = await this.call(`${TRADE}/assets?status=active&asset_class=us_equity`);
+    const map = new Map(list.filter((a) => a.tradable && ["NYSE", "NASDAQ", "AMEX", "ARCA", "BATS"].includes(a.exchange)).map((a) => [a.symbol as string, String(a.name ?? "")]));
+    companyCache = { at: Date.now(), map };
+    return map;
   }
 }
 

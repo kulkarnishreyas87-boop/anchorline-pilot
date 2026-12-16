@@ -3,7 +3,9 @@ import assert from "node:assert/strict";
 import { FakeBroker, fakeJudge } from "./fake";
 import { MemoryStore } from "./store";
 import { runTick } from "./trader";
-import type { Decision, NewsEvent, Rules, TickLog, Trade, Trust } from "./types";
+import { namesCompany } from "./news";
+import { publisher } from "./alpaca";
+import type { Article, Decision, NewsEvent, Rules, TickLog, Trade, Trust } from "./types";
 
 const setup = () => ({ broker: new FakeBroker(), store: new MemoryStore(), judge: fakeJudge(), sleep: async () => {} });
 type S = ReturnType<typeof setup>;
@@ -125,7 +127,27 @@ test("Karthik's pause, sector ban and close-all are obeyed", async () => {
   assert.equal(s.broker.held.AAA.qty, 0);
 });
 
+test("news whose link doesn't open is not bought on", async () => {
+  const s = setup(); s.broker.addNews("AAA"); await runTick({ ...s, linkOpens: async () => false });
+  assert.equal(s.broker.calls.buy, 0); assert.match((await s.store.list<Decision>("decision"))[0].why, /link doesn't open/);
+});
+
 test("nothing is bought when the market is closed", async () => {
   const s = setup(); s.broker.addNews("AAA"); s.broker.isOpen = false; await runTick(s);
   assert.equal(s.broker.calls.buy, 0);
+});
+
+test("a symbol that belongs to a different company is refused", () => {
+  const a = (headline: string) => ({ headline, summary: "", content: "" }) as Article;
+  const no: [string, string, string][] = [["Canaccord Genuity Initiates Coverage of Remix", "CF", "CF Industries Holding, Inc."], ["Stifel keeps Buy on WELL Health Technologies", "WELL", "Welltower Inc."], ["Benz Mining Reports Wider Loss", "BZ", "KANZHUN LIMITED American Depositary Shares"], ["Citigroup Increases Target for Roche", "ROP", "Roper Technologies, Inc. Common Stock"], ["HydroGraph Clean Power Joins Group", "HG", "Hamilton Insurance Group, Ltd."], ["Americas Gold and Silver drill results", "USA", "Liberty All-Star Equity Fund"]];
+  for (const [h, s, n] of no) assert.equal(namesCompany(a(h), s, n), false, s);
+  const yes: [string, string, string][] = [["Sarepta upgraded", "SRPT", "Sarepta Therapeutics, Inc. Common Stock"], ["Nvidia unveils chip", "NVDA", "NVIDIA Corporation Common Stock"], ["Meta signs deal", "META", "Meta Platforms, Inc. Class A Common Stock"], ["Google wins", "GOOGL", "Alphabet Inc. Class A"], ["Coca-Cola raises guidance", "KO", "Coca-Cola Company"], ["Amazon expands", "AMZN", "Amazon.com, Inc."], ["CF Industries beats", "CF", "CF Industries Holding, Inc."]];
+  for (const [h, s, n] of yes) assert.equal(namesCompany(a(h), s, n), true, s);
+  assert.equal(publisher("https://www.businesswire.com/x", "fiscal.ai"), "businesswire.com");
+});
+test("overnight news is read before the open, then bought once trading starts", async () => {
+  const s = setup(); s.broker.addNews("AAA"); s.broker.isOpen = false;
+  const clock = s.broker.clock.bind(s.broker); s.broker.clock = async () => ({ ...(await clock()), nextOpen: new Date(Date.now() + 1800000).toISOString() });
+  await runTick(s); assert.equal((await s.store.list<NewsEvent>("event"))[0].status, "candidate"); assert.equal(s.broker.calls.buy, 0);
+  s.broker.isOpen = true; await runTick(s); assert.equal(s.broker.calls.buy, 1);
 });

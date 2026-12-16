@@ -95,6 +95,7 @@ export class FakeBroker implements Broker {
   }
   async priceAt(s: string) { return this.before[s] ?? this.price[s]; }
   async news() { return this.articles; }
+  async companies() { return new Map([...new Set([...Object.keys(this.price), "ZZZ"])].map((s) => [s, `${s} Inc. Common Stock`])); }
   addNews(symbol: string, o: Partial<Article> = {}) {
     this.price[symbol] ??= 100;
     const id = `n${this.articles.length + 1}`;

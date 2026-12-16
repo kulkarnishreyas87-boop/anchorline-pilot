@@ -131,10 +131,11 @@ export function describe(c: RuleChange): string[] {
     const gone = c.remove[f]?.filter((x) => x !== "*");
     if (c.remove[f]?.includes("*") && !c.add[f]) out.push(`${L[f][1]} everything listed before`);
     if (gone?.length) out.push(`${L[f][1]} ${gone.map(words).join(", ")}`);
-    if (c.add[f]?.length) out.push(`${L[f][0]} ${c.add[f]!.map(f === "notes" || f === "reportNotes" ? String : words).join(", ")}`);
+    const shown = f === "bannedSymbols" ? c.add[f]?.filter((x) => !c.add.sellSymbols?.includes(x)) : c.add[f];
+    if (shown?.length) out.push(`${L[f][0]} ${shown.map(f === "notes" || f === "reportNotes" ? String : words).join(", ")}`);
   }
   if (s.sellBanned) out.push("Holdings covered by a ban are sold too.");
-  else if (c.add.bannedSymbols || c.add.bannedSectors || c.add.onlySectors || c.add.onlySymbols) out.push("Shares we already hold are kept until their planned sale. Tell me if you want them sold now.");
+  else if (c.add.bannedSymbols?.some((x) => !c.add.sellSymbols?.includes(x)) || c.add.bannedSectors || c.add.onlySectors || c.add.onlySymbols) out.push("Shares we already hold are kept until their planned sale. Tell me if you want them sold now.");
   const span = [c.from && `from ${ist(c.from)}`, c.until && `until ${ist(c.until)}`].filter(Boolean).join(" ");
   return span ? out.map((x) => `${x} (${span})`) : out;
 }

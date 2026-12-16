@@ -1,23 +1,23 @@
 import { AlpacaError, type Broker } from "./alpaca";
 import type { Judge } from "./judge";
-import { dropReason, verdictProblem } from "./news";
+import { dropReason, namesCompany, verdictProblem } from "./news";
 import {
-  MAX_MOVE_SINCE_NEWS_PCT, MIN_DOLLAR_VOLUME, TRUST_START,
-  banReason, bracketPrices, buyWindow, exitCall, finalScore, foldRules, lossGate, nyDate, sizeShares, stopPct, surplus, trustScore,
+  MAX_MOVE_SINCE_NEWS_PCT, MIN_DOLLAR_VOLUME,
+  banReason, bracketPrices, buyWindow, exitCall, finalScore, foldRules, lossGate, nyDate, sizeShares, startingTrust, stopPct, surplus, trustScore,
 } from "./rules";
 import type { Store } from "./store";
 import { handleInbox, type MailDeps } from "./inbox";
 import { sendDueReport } from "./report";
 import type { Article, Decision, NewsEvent, Order, Position, RuleChange, Rules, TickLog, Trade, TradingDay, Trust } from "./types";
 
-export type TickDeps = { broker: Broker; store: Store; judge: Judge; endDate?: string | null; mail?: MailDeps; sleep?: (ms: number) => Promise<void> };
+export type TickDeps = { broker: Broker; store: Store; judge: Judge; endDate?: string | null; mail?: MailDeps; linkOpens?: (url: string) => Promise<boolean>; sleep?: (ms: number) => Promise<void> };
 export type TickResult = { skipped: true } | (TickLog & { skipped?: false });
 
 const LIVE = new Set(["planned", "submitted", "open", "exiting"]);
 const DONE = new Set(["filled", "canceled", "expired", "rejected", "done_for_day", "replaced"]);
 const isOpen = (o: Order) => !DONE.has(o.status);
 const MAX_BUYS_PER_TICK = 3;
-const BATCH = 20;
+const BATCH = 20, BATCHES = 8; // up to 160 articles read per run
 const r2 = (n: number) => Math.round(n * 100) / 100;
 const money = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
@@ -106,9 +106,10 @@ class Cycle {
     const stop = buyWindow(clock, todays, this.d.endDate ?? null)
       ?? (rules.closeAll ? "Karthik asked for every position to be closed" : rules.paused ? "Karthik has paused buying" : gate.buys ? null : gate.why);
     const late = rules.maxHoldDays === 1 && todays && Date.parse(todays.close) - t0 < 120 * 60000 ? "Too late in the day to buy under a one-day holding limit" : null;
+    const soon = Date.parse(clock.nextOpen) - t0 < 2 * 3600000; // read overnight news before the open, so it is ready in time
+    if ((clock.isOpen || soon) && !rules.paused && !rules.closeAll) await this.readNews(this.freshSince(t0, today, calendar), rules);
     if (stop ?? late) { this.note(`Not buying: ${stop ?? late}`); return; }
     const since = this.freshSince(t0, today, calendar);
-    await this.readNews(since, rules);
     const now = await b.account(); // exits above may have changed the cash
     await this.buy({ rules, since, half: gate.half, trades, positions, equity: now.equity, cash: now.cash });
   }
@@ -181,12 +182,12 @@ class Cycle {
   private async learn(t: Trade) {
     if (t.learned) return;
     for (const key of t.trustKeys) {
-      const tr = (await this.s.get<Trust & { id: string }>("trust", key)) ?? { id: key, key, n: 0, wins: 0, score: TRUST_START, history: [] };
+      const tr = (await this.s.get<Trust & { id: string }>("trust", key)) ?? { id: key, key, n: 0, wins: 0, score: startingTrust(key), history: [] };
       if (tr.history.some((h) => h.tradeId === t.id)) continue;
       const before = tr.score;
       tr.n += 1;
       tr.wins += (t.excessPct ?? 0) > 0 ? 1 : 0;
-      tr.score = trustScore(tr.n, tr.wins);
+      tr.score = trustScore(tr.n, tr.wins, startingTrust(key));
       tr.history.push({ at: new Date().toISOString(), tradeId: t.id, symbol: t.symbol, excessPct: t.excessPct ?? 0, before, after: tr.score });
       await this.s.put("trust", tr);
     }
@@ -241,38 +242,47 @@ class Cycle {
     this.note(`${t.symbol}: stop-loss put back in place`);
   }
 
-  /** Fetches new articles, filters them, has the AI assess the rest and files the result. */
+  /** Fetches new articles, files every one worth reading, and has the AI assess as many as fit in this run. */
   private async readNews(since: number, rules: Rules) {
-    const all = await this.b.news(new Date(since).toISOString()).catch((e) => { this.note(`News unavailable: ${e.message.slice(0, 150)}`); return [] as Article[]; });
-    const known = await this.s.known("event", all.map((a) => a.id));
-    const fresh = all.filter((a) => !known.has(a.id));
-    this.log.newArticles = fresh.length;
-    const seenAt = new Date().toISOString();
-    const toRead: Article[] = [];
-    const dropped: NewsEvent[] = [];
-    for (const a of fresh) {
-      const why = dropReason(a, Date.now(), since);
-      if (why) dropped.push({ id: a.id, article: { ...a, content: "" }, verdict: null, status: "rejected", why, seenAt });
-      else toRead.push(a);
-    }
-    await Promise.all(dropped.map((e) => this.s.add("event", e)));
-    const batches = [toRead.slice(0, BATCH), toRead.slice(BATCH, BATCH * 2)].filter((x) => x.length);
-    if (toRead.length > BATCH * 2) this.note(`${toRead.length - BATCH * 2} articles left for the next run`);
+    const cursor = await this.s.get<{ id: string; at: string }>("meta", "news");
+    // Overlaps the last fetch by half an hour, because some articles arrive late.
+    const from = Math.max(since, cursor ? Date.parse(cursor.at) - 30 * 60000 : 0), asked = new Date().toISOString();
+    try {
+      const [all, companies] = await Promise.all([this.b.news(new Date(from).toISOString()), this.b.companies()]);
+      const known = await this.s.known("event", all.map((a) => a.id));
+      const save: NewsEvent[] = [];
+      for (const raw of all) {
+        const us = raw.symbols.filter((x) => companies.has(x));
+        if (known.has(raw.id) || !us.length) continue; // seen before, or not about a US-listed stock
+        this.log.newArticles += 1;
+        const named = us.filter((x) => namesCompany(raw, x, companies.get(x)!));
+        const a: Article = { ...raw, symbols: named, companies: Object.fromEntries(named.map((x) => [x, companies.get(x)!])) };
+        const why = named.length ? dropReason(a, Date.now(), since) : `The feed tagged this ${us.join(", ")}, but the article is about a different company`;
+        save.push({ id: a.id, article: why ? { ...a, content: "" } : a, verdict: null, status: why ? "rejected" : "queued", why: why ?? "Waiting to be read", seenAt: asked });
+      }
+      await Promise.all(save.map((e) => this.s.add("event", e)));
+      await this.s.put("meta", { id: "news", at: asked });
+    } catch (e) { this.note(`News unavailable: ${(e as Error).message.slice(0, 150)}`); }
+
+    const queue = (await this.s.list<NewsEvent>("event", 4000)).filter((e) => e.status === "queued" && Date.parse(e.article.publishedAt) >= since)
+      .sort((x, y) => y.article.publishedAt.localeCompare(x.article.publishedAt));
+    if (queue.length > BATCH * BATCHES) this.note(`${queue.length - BATCH * BATCHES} articles left for the next run`);
+    const batches = Array.from({ length: BATCHES }, (_, i) => queue.slice(i * BATCH, (i + 1) * BATCH)).filter((x) => x.length);
     await Promise.all(batches.map(async (batch) => {
-      const { verdicts, call } = await this.d.judge(batch, rules.notes);
+      const { verdicts, call } = await this.d.judge(batch.map((e) => e.article), rules.notes);
       await this.s.put("ai", call);
       if (!call.ok) { this.note(`AI unavailable, so these articles wait: ${call.error}`); return; }
-      for (const a of batch) {
-        const v = verdicts.find((x) => x.articleId === a.id) ?? null;
-        const why = v ? verdictProblem(a, v) : "The AI gave no answer for this article";
-        await this.s.add<NewsEvent>("event", { id: a.id, article: { ...a, content: a.content.slice(0, 600) }, verdict: v, status: why ? "rejected" : "candidate", why: why ?? v!.reason, seenAt });
+      for (const e of batch) {
+        const v = verdicts.find((x) => x.articleId === e.id) ?? null;
+        const why = v ? verdictProblem(e.article, v) : "The AI gave no answer for this article";
+        await this.s.put<NewsEvent>("event", { ...e, article: { ...e.article, content: e.article.content.slice(0, 600) }, verdict: v, status: why ? "rejected" : "candidate", why: why ?? v!.reason, seenAt: new Date().toISOString() });
       }
     }));
   }
 
   private async buy(c: { rules: Rules; since: number; half: boolean; trades: Trade[]; positions: Position[]; equity: number; cash: number }) {
     const { rules } = c;
-    const events = (await this.s.list<NewsEvent>("event", 600)).filter((e) => e.status === "candidate" && Date.parse(e.article.publishedAt) >= c.since);
+    const events = (await this.s.list<NewsEvent>("event", 4000)).filter((e) => e.status === "candidate" && Date.parse(e.article.publishedAt) >= c.since);
     const groups = new Map<string, NewsEvent[]>();
     for (const e of events) groups.set(e.verdict!.symbol, [...(groups.get(e.verdict!.symbol) ?? []), e]);
 
@@ -280,7 +290,7 @@ class Cycle {
     for (const all of groups.values()) {
       all.sort((a, b) => b.verdict!.strength - a.verdict!.strength);
       const e = all[0], keys = [`source:${e.article.source}`, `kind:${e.verdict!.eventType}`];
-      const trusts = await Promise.all(keys.map(async (k) => (await this.s.get<Trust>("trust", k))?.score ?? TRUST_START));
+      const trusts = await Promise.all(keys.map(async (k) => (await this.s.get<Trust>("trust", k))?.score ?? startingTrust(k)));
       ranked.push({ e, all, keys, score: finalScore(e.verdict!.strength, trusts) });
     }
     ranked.sort((a, b) => b.score - a.score);
@@ -320,7 +330,6 @@ class Cycle {
         if (!q?.price) return skip("No price available", false);
         if (Date.now() - Date.parse(q.tradeTime) > 20 * 60000) return skip("The latest price is too old to trust", false);
         if (q.price < rules.minPrice) return skip(`Price is under $${rules.minPrice}`);
-        if (q.bid > 0 && q.ask > q.bid && (q.ask - q.bid) / q.price > 0.02) return skip("Gap between buying and selling price is too wide", false);
         const bars = (await this.b.dailyBars([sym]))[sym]?.slice(-14) ?? [];
         if (bars.length < 10) return skip("Not enough price history");
         const range = bars.reduce((n, b) => n + ((b.h - b.l) / b.c) * 100, 0) / bars.length;
@@ -331,6 +340,8 @@ class Cycle {
         const moved = r2(((q.price - before) / before) * 100);
         if (moved > MAX_MOVE_SINCE_NEWS_PCT) return skip(`Already up ${moved}% since the news, so we're too late`);
         if (moved < -2) return skip(`Down ${-moved}% since the news: the market disagrees with the good news`);
+
+        if (this.d.linkOpens && !(await this.d.linkOpens(a.url!))) return skip("The news link doesn't open, so the reason couldn't be checked");
 
         const sp = rules.stopLossPct ?? stopPct(range), { stop, target } = bracketPrices(q.price, sp);
         const qty = sizeShares({ rules, equity: c.equity, cash: c.cash, pendingBuys: pending, price: q.price, stopPct: sp, half: c.half, heldValue: 0 });

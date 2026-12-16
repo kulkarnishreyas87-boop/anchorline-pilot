@@ -149,8 +149,14 @@ export function exitCall(t: Trade, p: Position, rules: Rules, equity: number, cl
 
 /** Trust starts at 0.6 and moves slowly: one result is weak evidence. */
 export const TRUST_START = 0.6;
-export function trustScore(n: number, wins: number): number {
-  return Math.round(((TRUST_START * 12 + wins) / (12 + n)) * 1000) / 1000;
+/** Where a publisher starts: company news wires and regulators a little higher, foreign-language sites lower. */
+export function startingTrust(key: string): number {
+  if (/^source:.*(sec\.gov|businesswire|globenewswire|prnewswire|newsfilecorp|accesswire|reuters|fda\.gov)/.test(key)) return 0.65;
+  if (/^source:.*\.(?!com$|org$|net$|gov$|ca$|uk$|ai$|io$|co$|example$)[a-z]+$/.test(key)) return 0.5;
+  return TRUST_START;
+}
+export function trustScore(n: number, wins: number, start = TRUST_START): number {
+  return Math.round(((start * 12 + wins) / (12 + n)) * 1000) / 1000;
 }
 /** News strength adjusted by how far its source and kind of news have earned trust. */
 export function finalScore(strength: number, trusts: number[]): number {

@@ -55,6 +55,7 @@ export type Bar = { t: string; h: number; l: number; c: number; v: number };
 export type Article = {
   id: string; source: string; headline: string; summary: string; content: string;
   url: string | null; symbols: string[]; publishedAt: string;
+  companies?: Record<string, string>; // symbol to listed company name
 };
 
 export type Verdict = {
@@ -64,7 +65,7 @@ export type Verdict = {
 };
 
 export type NewsEvent = {
-  id: string; article: Article; verdict: Verdict | null; status: "candidate" | "rejected" | "used";
+  id: string; article: Article; verdict: Verdict | null; status: "queued" | "candidate" | "rejected" | "used";
   why: string; seenAt: string;
 };
 
